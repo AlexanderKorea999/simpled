@@ -22,6 +22,24 @@
 #define MAX_EVENTS 256
 #define REQUEST_CAP 8192
 #define TARGET_CAP 4096
+#define CACHE_CAP (256U * 1024U * 1024U)
+#define CACHE_BUCKETS 65536
+
+typedef struct cache_entry {
+    struct cache_entry *newer;
+    struct cache_entry *older;
+    struct cache_entry *hash_next;
+    char *path;
+    unsigned char *data;
+    size_t allocation_size;
+    size_t hash;
+    size_t references;
+    dev_t device;
+    ino_t inode;
+    off_t file_size;
+    struct timespec modified;
+    struct timespec changed;
+} cache_entry_t;
 
 typedef struct {
     int fd;
@@ -36,14 +54,201 @@ typedef struct {
     size_t body_sent;
     off_t file_offset;
     off_t file_size;
+    cache_entry_t *cached_file;
     bool head_only;
 } client_t;
 
 static volatile sig_atomic_t stopping;
+static cache_entry_t *cache_newest;
+static cache_entry_t *cache_oldest;
+static cache_entry_t *cache_buckets[CACHE_BUCKETS];
+static size_t cache_used;
 
 static void stop_server(int signal_number) {
     (void)signal_number;
     stopping = 1;
+}
+
+static void free_cache_entry(cache_entry_t *entry) {
+    cache_used -= entry->allocation_size;
+    free(entry->data);
+    free(entry->path);
+    free(entry);
+}
+
+static void unlink_cache_lru(cache_entry_t *entry) {
+    if (entry->newer)
+        entry->newer->older = entry->older;
+    else
+        cache_newest = entry->older;
+    if (entry->older)
+        entry->older->newer = entry->newer;
+    else
+        cache_oldest = entry->newer;
+    entry->newer = NULL;
+    entry->older = NULL;
+}
+
+static void remove_cache_entry(cache_entry_t *entry) {
+    unlink_cache_lru(entry);
+    cache_entry_t **bucket_entry = &cache_buckets[entry->hash % CACHE_BUCKETS];
+    while (*bucket_entry && *bucket_entry != entry)
+        bucket_entry = &(*bucket_entry)->hash_next;
+    if (*bucket_entry)
+        *bucket_entry = entry->hash_next;
+    entry->hash_next = NULL;
+}
+
+static void release_cache_entry(cache_entry_t *entry) {
+    if (entry)
+        entry->references--;
+}
+
+static void touch_cache_entry(cache_entry_t *entry) {
+    if (entry == cache_newest)
+        return;
+    unlink_cache_lru(entry);
+    entry->older = cache_newest;
+    if (cache_newest)
+        cache_newest->newer = entry;
+    else
+        cache_oldest = entry;
+    cache_newest = entry;
+}
+
+static bool cache_metadata_matches(const cache_entry_t *entry,
+                                   const struct stat *info) {
+    return entry->device == info->st_dev && entry->inode == info->st_ino &&
+           entry->file_size == info->st_size &&
+           entry->modified.tv_sec == info->st_mtim.tv_sec &&
+           entry->modified.tv_nsec == info->st_mtim.tv_nsec &&
+           entry->changed.tv_sec == info->st_ctim.tv_sec &&
+           entry->changed.tv_nsec == info->st_ctim.tv_nsec;
+}
+
+static size_t cache_path_hash(const char *path) {
+    size_t hash = (size_t)5381;
+    for (const unsigned char *cursor = (const unsigned char *)path; *cursor;
+         cursor++)
+        hash = ((hash << 5) + hash) ^ *cursor;
+    return hash;
+}
+
+static cache_entry_t *find_cached_file(const char *path,
+                                      const struct stat *info) {
+    size_t hash = cache_path_hash(path);
+    cache_entry_t *entry = cache_buckets[hash % CACHE_BUCKETS];
+    while (entry) {
+        cache_entry_t *next = entry->hash_next;
+        if (entry->hash != hash || strcmp(entry->path, path) != 0) {
+            entry = next;
+            continue;
+        }
+        if (cache_metadata_matches(entry, info)) {
+            entry->references++;
+            touch_cache_entry(entry);
+            return entry;
+        }
+        if (entry->references == 0) {
+            remove_cache_entry(entry);
+            free_cache_entry(entry);
+        }
+        entry = next;
+    }
+    return NULL;
+}
+
+static void evict_cache_entries(size_t required) {
+    while (cache_used > CACHE_CAP - required) {
+        cache_entry_t *entry = cache_oldest;
+        while (entry && entry->references != 0)
+            entry = entry->newer;
+        if (!entry)
+            return;
+        remove_cache_entry(entry);
+        free_cache_entry(entry);
+    }
+}
+
+static cache_entry_t *load_cached_file(const char *path, int file_fd,
+                                       const struct stat *info) {
+    if (info->st_size < 0 || (uintmax_t)info->st_size > CACHE_CAP)
+        return NULL;
+    size_t file_size = (size_t)info->st_size;
+    size_t data_allocation = file_size ? file_size : 1;
+    size_t path_size = strlen(path) + 1;
+    if (path_size > SIZE_MAX - sizeof(cache_entry_t) ||
+        data_allocation > SIZE_MAX - sizeof(cache_entry_t) - path_size)
+        return NULL;
+    size_t allocation_size = sizeof(cache_entry_t) + path_size + data_allocation;
+    if (allocation_size > CACHE_CAP)
+        return NULL;
+    evict_cache_entries(allocation_size);
+    if (cache_used > CACHE_CAP - allocation_size)
+        return NULL;
+
+    cache_entry_t *entry = calloc(1, sizeof(*entry));
+    if (!entry)
+        return NULL;
+    entry->path = malloc(path_size);
+    entry->data = malloc(data_allocation);
+    if (!entry->path || !entry->data) {
+        free(entry->path);
+        free(entry->data);
+        free(entry);
+        return NULL;
+    }
+    memcpy(entry->path, path, path_size);
+    size_t received = 0;
+    while (received < file_size) {
+        ssize_t count = pread(file_fd, entry->data + received,
+                              file_size - received, (off_t)received);
+        if (count > 0) {
+            received += (size_t)count;
+            continue;
+        }
+        if (count < 0 && errno == EINTR)
+            continue;
+        free(entry->data);
+        free(entry->path);
+        free(entry);
+        return NULL;
+    }
+
+    struct stat after_read;
+    if (fstat(file_fd, &after_read) < 0 ||
+        !cache_metadata_matches(&(cache_entry_t){
+            .device = info->st_dev,
+            .inode = info->st_ino,
+            .file_size = info->st_size,
+            .modified = info->st_mtim,
+            .changed = info->st_ctim,
+        }, &after_read)) {
+        free(entry->data);
+        free(entry->path);
+        free(entry);
+        return NULL;
+    }
+
+    entry->allocation_size = allocation_size;
+    entry->hash = cache_path_hash(path);
+    entry->references = 1;
+    entry->device = info->st_dev;
+    entry->inode = info->st_ino;
+    entry->file_size = info->st_size;
+    entry->modified = info->st_mtim;
+    entry->changed = info->st_ctim;
+    cache_used += allocation_size;
+    entry->older = cache_newest;
+    if (cache_newest)
+        cache_newest->newer = entry;
+    else
+        cache_oldest = entry;
+    cache_newest = entry;
+    size_t bucket = entry->hash % CACHE_BUCKETS;
+    entry->hash_next = cache_buckets[bucket];
+    cache_buckets[bucket] = entry;
+    return entry;
 }
 
 static void close_client(int epoll_fd, client_t *client) {
@@ -51,6 +256,8 @@ static void close_client(int epoll_fd, client_t *client) {
     close(client->fd);
     if (client->file_fd >= 0)
         close(client->file_fd);
+    if (client->cached_file)
+        release_cache_entry(client->cached_file);
     free(client);
 }
 
@@ -94,7 +301,17 @@ static int open_index(int dir_fd) {
     return fd;
 }
 
-static int open_static_file(int root_fd, const char *path) {
+static bool set_index_cache_path(const char *path, char *cache_path,
+                                 size_t capacity) {
+    size_t path_len = strlen(path);
+    const char *separator = path_len > 0 && path[path_len - 1] == '/' ? "" : "/";
+    int written = snprintf(cache_path, capacity, "%s%sindex.html", path,
+                           separator);
+    return written > 0 && (size_t)written < capacity;
+}
+
+static int open_static_file(int root_fd, const char *path, char *cache_path,
+                            size_t cache_path_capacity) {
     int dir_fd = dup(root_fd);
     if (dir_fd < 0)
         return -1;
@@ -108,6 +325,12 @@ static int open_static_file(int root_fd, const char *path) {
     if (*cursor == '\0') {
         int fd = open_index(dir_fd);
         close(dir_fd);
+        if (fd >= 0 && !set_index_cache_path("/", cache_path,
+                                             cache_path_capacity)) {
+            close(fd);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
         return fd;
     }
 
@@ -163,6 +386,12 @@ static int open_static_file(int root_fd, const char *path) {
             int index_fd = open_index(fd);
             close(fd);
             close(dir_fd);
+            if (index_fd >= 0 &&
+                !set_index_cache_path(path, cache_path, cache_path_capacity)) {
+                close(index_fd);
+                errno = ENAMETOOLONG;
+                return -1;
+            }
             return index_fd;
         }
         close(dir_fd);
@@ -171,6 +400,13 @@ static int open_static_file(int root_fd, const char *path) {
             errno = EACCES;
             return -1;
         }
+        size_t path_size = strlen(path) + 1;
+        if (path_size > cache_path_capacity) {
+            close(fd);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(cache_path, path, path_size);
         return fd;
     }
 }
@@ -289,7 +525,9 @@ static bool prepare_response(client_t *client, int root_fd) {
         set_error_response(client, 400, "Bad Request", "Bad Request\n");
         return true;
     }
-    int file_fd = open_static_file(root_fd, path);
+    char cache_path[TARGET_CAP + sizeof("/index.html")];
+    int file_fd = open_static_file(root_fd, path, cache_path,
+                                   sizeof(cache_path));
     if (file_fd < 0) {
         set_error_response(client, 404, "Not Found", "Not Found\n");
         return true;
@@ -302,7 +540,14 @@ static bool prepare_response(client_t *client, int root_fd) {
     }
     client->file_fd = file_fd;
     client->file_size = info.st_size;
-    const char *type = content_type(path);
+    client->cached_file = find_cached_file(cache_path, &info);
+    if (!client->cached_file)
+        client->cached_file = load_cached_file(cache_path, file_fd, &info);
+    if (client->cached_file) {
+        close(client->file_fd);
+        client->file_fd = -1;
+    }
+    const char *type = content_type(cache_path);
     int written = snprintf(client->header, sizeof(client->header),
                            "HTTP/1.1 200 OK\r\n"
                            "Content-Length: %lld\r\n"
@@ -311,7 +556,8 @@ static bool prepare_response(client_t *client, int root_fd) {
                            "Server: staticd\r\n\r\n",
                            (long long)client->file_size, type);
     if (written <= 0 || (size_t)written >= sizeof(client->header)) {
-        close(file_fd);
+        if (client->file_fd >= 0)
+            close(client->file_fd);
         client->file_fd = -1;
         set_error_response(client, 500, "Internal Server Error",
                            "Internal Server Error\n");
@@ -338,6 +584,25 @@ static bool write_response(client_t *client) {
     }
     if (client->head_only)
         return false;
+
+    if (client->cached_file) {
+        while (client->file_offset < client->file_size) {
+            ssize_t sent = send(client->fd,
+                                client->cached_file->data + client->file_offset,
+                                (size_t)(client->file_size - client->file_offset),
+                                MSG_NOSIGNAL);
+            if (sent > 0) {
+                client->file_offset += sent;
+                continue;
+            }
+            if (sent < 0 && errno == EINTR)
+                continue;
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return true;
+            return false;
+        }
+        return false;
+    }
 
     if (client->file_fd >= 0) {
         while (client->file_offset < client->file_size) {
