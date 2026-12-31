@@ -1,0 +1,548 @@
+#define _GNU_SOURCE
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/epoll.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define MAX_EVENTS 256
+#define REQUEST_CAP 8192
+#define TARGET_CAP 4096
+
+typedef struct {
+    int fd;
+    int file_fd;
+    char request[REQUEST_CAP + 1];
+    size_t request_len;
+    char header[512];
+    size_t header_len;
+    size_t header_sent;
+    const char *body;
+    size_t body_len;
+    size_t body_sent;
+    off_t file_offset;
+    off_t file_size;
+    bool head_only;
+} client_t;
+
+static volatile sig_atomic_t stopping;
+
+static void stop_server(int signal_number) {
+    (void)signal_number;
+    stopping = 1;
+}
+
+static void close_client(int epoll_fd, client_t *client) {
+    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, client->fd, NULL);
+    close(client->fd);
+    if (client->file_fd >= 0)
+        close(client->file_fd);
+    free(client);
+}
+
+static int set_write_event(int epoll_fd, client_t *client) {
+    struct epoll_event event = {
+        .events = EPOLLOUT,
+        .data.ptr = client,
+    };
+    return epoll_ctl(epoll_fd, EPOLL_CTL_MOD, client->fd, &event);
+}
+
+static void set_error_response(client_t *client, int status,
+                               const char *reason, const char *body) {
+    client->body = body;
+    client->body_len = strlen(body);
+    client->file_size = 0;
+    client->file_offset = 0;
+    int written = snprintf(client->header, sizeof(client->header),
+                           "HTTP/1.1 %d %s\r\n"
+                           "Content-Length: %zu\r\n"
+                           "Content-Type: text/plain; charset=utf-8\r\n"
+                           "Connection: close\r\n"
+                           "Server: staticd\r\n\r\n",
+                           status, reason, client->body_len);
+    client->header_len = written > 0 && (size_t)written < sizeof(client->header)
+                             ? (size_t)written
+                             : 0;
+}
+
+static int open_index(int dir_fd) {
+    int fd = openat(dir_fd, "index.html",
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    struct stat info;
+    if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode)) {
+        close(fd);
+        errno = ENOENT;
+        return -1;
+    }
+    return fd;
+}
+
+static int open_static_file(int root_fd, const char *path) {
+    int dir_fd = dup(root_fd);
+    if (dir_fd < 0)
+        return -1;
+    const char *cursor = path;
+    size_t path_len = strlen(path);
+    bool trailing_slash = path_len > 0 && path[path_len - 1] == '/';
+
+    while (*cursor == '/')
+        cursor++;
+
+    if (*cursor == '\0') {
+        int fd = open_index(dir_fd);
+        close(dir_fd);
+        return fd;
+    }
+
+    for (;;) {
+        const char *slash = strchr(cursor, '/');
+        size_t component_len = slash ? (size_t)(slash - cursor) : strlen(cursor);
+        if (component_len == 0) {
+            cursor++;
+            continue;
+        }
+
+        char component[NAME_MAX + 1];
+        if (component_len > NAME_MAX) {
+            close(dir_fd);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(component, cursor, component_len);
+        component[component_len] = '\0';
+        if (strcmp(component, ".") == 0 || strcmp(component, "..") == 0) {
+            close(dir_fd);
+            errno = EACCES;
+            return -1;
+        }
+
+        const char *next = slash ? slash + 1 : cursor + component_len;
+        while (*next == '/')
+            next++;
+        bool final_component = *next == '\0';
+        int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        if (!final_component)
+            flags |= O_DIRECTORY;
+        int fd = openat(dir_fd, component, flags);
+        if (fd < 0) {
+            close(dir_fd);
+            return -1;
+        }
+
+        if (!final_component) {
+            close(dir_fd);
+            dir_fd = fd;
+            cursor = next;
+            continue;
+        }
+
+        struct stat info;
+        if (fstat(fd, &info) < 0) {
+            close(fd);
+            close(dir_fd);
+            return -1;
+        }
+        if (S_ISDIR(info.st_mode)) {
+            int index_fd = open_index(fd);
+            close(fd);
+            close(dir_fd);
+            return index_fd;
+        }
+        close(dir_fd);
+        if (!S_ISREG(info.st_mode) || trailing_slash) {
+            close(fd);
+            errno = EACCES;
+            return -1;
+        }
+        return fd;
+    }
+}
+
+static int hex_value(char ch) {
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    ch = (char)tolower((unsigned char)ch);
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    return -1;
+}
+
+static bool decode_target(const char *target, char *path, size_t capacity) {
+    if (target[0] != '/')
+        return false;
+    size_t out = 0;
+    for (size_t i = 0; target[i] != '\0' && target[i] != '?'; i++) {
+        unsigned char value = (unsigned char)target[i];
+        if (value == '%') {
+            int high = hex_value(target[i + 1]);
+            int low = target[i + 1] ? hex_value(target[i + 2]) : -1;
+            if (high < 0 || low < 0)
+                return false;
+            value = (unsigned char)((high << 4) | low);
+            i += 2;
+        }
+        if (value == '\0' || value == '\\' || value < 0x20 || value == 0x7f)
+            return false;
+        if (out + 1 >= capacity)
+            return false;
+        path[out++] = (char)value;
+    }
+    path[out] = '\0';
+    return true;
+}
+
+static const char *content_type(const char *path) {
+    const char *extension = strrchr(path, '.');
+    if (!extension)
+        return "application/octet-stream";
+    extension++;
+    if (strcasecmp(extension, "html") == 0 || strcasecmp(extension, "htm") == 0)
+        return "text/html; charset=utf-8";
+    if (strcasecmp(extension, "css") == 0)
+        return "text/css; charset=utf-8";
+    if (strcasecmp(extension, "js") == 0 || strcasecmp(extension, "mjs") == 0)
+        return "text/javascript; charset=utf-8";
+    if (strcasecmp(extension, "json") == 0)
+        return "application/json";
+    if (strcasecmp(extension, "svg") == 0)
+        return "image/svg+xml";
+    if (strcasecmp(extension, "png") == 0)
+        return "image/png";
+    if (strcasecmp(extension, "jpg") == 0 || strcasecmp(extension, "jpeg") == 0)
+        return "image/jpeg";
+    if (strcasecmp(extension, "gif") == 0)
+        return "image/gif";
+    if (strcasecmp(extension, "webp") == 0)
+        return "image/webp";
+    if (strcasecmp(extension, "ico") == 0)
+        return "image/x-icon";
+    if (strcasecmp(extension, "txt") == 0)
+        return "text/plain; charset=utf-8";
+    if (strcasecmp(extension, "wasm") == 0)
+        return "application/wasm";
+    if (strcasecmp(extension, "pdf") == 0)
+        return "application/pdf";
+    if (strcasecmp(extension, "woff") == 0)
+        return "font/woff";
+    if (strcasecmp(extension, "woff2") == 0)
+        return "font/woff2";
+    return "application/octet-stream";
+}
+
+static bool prepare_response(client_t *client, int root_fd) {
+    char *end_headers = strstr(client->request, "\r\n\r\n");
+    if (!end_headers) {
+        set_error_response(client, 400, "Bad Request", "Bad Request\n");
+        return true;
+    }
+    char *line_end = strstr(client->request, "\r\n");
+    if (!line_end) {
+        set_error_response(client, 400, "Bad Request", "Bad Request\n");
+        return true;
+    }
+    *line_end = '\0';
+    char *first_space = strchr(client->request, ' ');
+    if (!first_space) {
+        set_error_response(client, 400, "Bad Request", "Bad Request\n");
+        return true;
+    }
+    *first_space++ = '\0';
+    char *second_space = strchr(first_space, ' ');
+    if (!second_space) {
+        set_error_response(client, 400, "Bad Request", "Bad Request\n");
+        return true;
+    }
+    *second_space++ = '\0';
+    if (strchr(second_space, ' ') != NULL ||
+        (strcmp(second_space, "HTTP/1.0") != 0 &&
+         strcmp(second_space, "HTTP/1.1") != 0)) {
+        set_error_response(client, 400, "Bad Request", "Bad Request\n");
+        return true;
+    }
+    if (strcmp(client->request, "GET") != 0 &&
+        strcmp(client->request, "HEAD") != 0) {
+        set_error_response(client, 405, "Method Not Allowed",
+                           "Method Not Allowed\n");
+        return true;
+    }
+    client->head_only = strcmp(client->request, "HEAD") == 0;
+
+    char path[TARGET_CAP];
+    if (!decode_target(first_space, path, sizeof(path))) {
+        set_error_response(client, 400, "Bad Request", "Bad Request\n");
+        return true;
+    }
+    int file_fd = open_static_file(root_fd, path);
+    if (file_fd < 0) {
+        set_error_response(client, 404, "Not Found", "Not Found\n");
+        return true;
+    }
+    struct stat info;
+    if (fstat(file_fd, &info) < 0 || info.st_size < 0) {
+        close(file_fd);
+        set_error_response(client, 404, "Not Found", "Not Found\n");
+        return true;
+    }
+    client->file_fd = file_fd;
+    client->file_size = info.st_size;
+    const char *type = content_type(path);
+    int written = snprintf(client->header, sizeof(client->header),
+                           "HTTP/1.1 200 OK\r\n"
+                           "Content-Length: %lld\r\n"
+                           "Content-Type: %s\r\n"
+                           "Connection: close\r\n"
+                           "Server: staticd\r\n\r\n",
+                           (long long)client->file_size, type);
+    if (written <= 0 || (size_t)written >= sizeof(client->header)) {
+        close(file_fd);
+        client->file_fd = -1;
+        set_error_response(client, 500, "Internal Server Error",
+                           "Internal Server Error\n");
+        return true;
+    }
+    client->header_len = (size_t)written;
+    return true;
+}
+
+static bool write_response(client_t *client) {
+    while (client->header_sent < client->header_len) {
+        ssize_t sent = send(client->fd, client->header + client->header_sent,
+                            client->header_len - client->header_sent,
+                            MSG_NOSIGNAL);
+        if (sent > 0) {
+            client->header_sent += (size_t)sent;
+            continue;
+        }
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return true;
+        return false;
+    }
+    if (client->head_only)
+        return false;
+
+    if (client->file_fd >= 0) {
+        while (client->file_offset < client->file_size) {
+            ssize_t sent = sendfile(client->fd, client->file_fd,
+                                    &client->file_offset,
+                                    (size_t)(client->file_size - client->file_offset));
+            if (sent > 0)
+                continue;
+            if (sent < 0 && errno == EINTR)
+                continue;
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return true;
+            return false;
+        }
+        return false;
+    }
+
+    while (client->body_sent < client->body_len) {
+        ssize_t sent = send(client->fd, client->body + client->body_sent,
+                            client->body_len - client->body_sent, MSG_NOSIGNAL);
+        if (sent > 0) {
+            client->body_sent += (size_t)sent;
+            continue;
+        }
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return true;
+        return false;
+    }
+    return false;
+}
+
+static void handle_read(int epoll_fd, client_t *client, int root_fd) {
+    for (;;) {
+        ssize_t received = recv(client->fd, client->request + client->request_len,
+                                REQUEST_CAP - client->request_len, 0);
+        if (received > 0) {
+            client->request_len += (size_t)received;
+            client->request[client->request_len] = '\0';
+            if (strstr(client->request, "\r\n\r\n")) {
+                prepare_response(client, root_fd);
+                if (set_write_event(epoll_fd, client) < 0)
+                    close_client(epoll_fd, client);
+                return;
+            }
+            if (client->request_len == REQUEST_CAP) {
+                set_error_response(client, 431, "Request Header Fields Too Large",
+                                   "Request Too Large\n");
+                if (set_write_event(epoll_fd, client) < 0)
+                    close_client(epoll_fd, client);
+                return;
+            }
+            continue;
+        }
+        if (received == 0) {
+            close_client(epoll_fd, client);
+            return;
+        }
+        if (errno == EINTR)
+            continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return;
+        close_client(epoll_fd, client);
+        return;
+    }
+}
+
+static int make_listener(int port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    int reuse = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+        close(fd);
+        return -1;
+    }
+    struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_port = htons((uint16_t)port),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+        listen(fd, 4096) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int main(int argc, char **argv) {
+    const char *root = argc > 1 ? argv[1] : ".";
+    long port = 8080;
+    if (argc > 3) {
+        fprintf(stderr, "Usage: %s [directory] [port]\n", argv[0]);
+        return 2;
+    }
+    if (argc > 2) {
+        char *end = NULL;
+        errno = 0;
+        port = strtol(argv[2], &end, 10);
+        if (errno || !end || *end != '\0' || port < 1 || port > 65535) {
+            fprintf(stderr, "Invalid port: %s\n", argv[2]);
+            return 2;
+        }
+    }
+    int root_fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root_fd < 0) {
+        perror("open document root");
+        return 1;
+    }
+    int listener_fd = make_listener((int)port);
+    if (listener_fd < 0) {
+        perror("create listener");
+        close(root_fd);
+        return 1;
+    }
+    int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (epoll_fd < 0) {
+        perror("epoll_create1");
+        close(listener_fd);
+        close(root_fd);
+        return 1;
+    }
+    struct epoll_event listener_event = {
+        .events = EPOLLIN,
+        .data.ptr = NULL,
+    };
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listener_fd, &listener_event) < 0) {
+        perror("epoll_ctl");
+        close(epoll_fd);
+        close(listener_fd);
+        close(root_fd);
+        return 1;
+    }
+
+    struct sigaction action = {0};
+    action.sa_handler = stop_server;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    struct sigaction ignore_pipe = {0};
+    ignore_pipe.sa_handler = SIG_IGN;
+    sigemptyset(&ignore_pipe.sa_mask);
+    sigaction(SIGPIPE, &ignore_pipe, NULL);
+    printf("Serving %s on http://0.0.0.0:%ld\n", root, port);
+    fflush(stdout);
+
+    struct epoll_event events[MAX_EVENTS];
+    while (!stopping) {
+        int count = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
+        if (count < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("epoll_wait");
+            break;
+        }
+        for (int i = 0; i < count; i++) {
+            client_t *client = events[i].data.ptr;
+            if (!client) {
+                for (;;) {
+                    int client_fd = accept4(listener_fd, NULL, NULL,
+                                            SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (client_fd < 0) {
+                        if (errno == EINTR)
+                            continue;
+                        if (errno != EAGAIN && errno != EWOULDBLOCK)
+                            perror("accept4");
+                        break;
+                    }
+                    client_t *accepted = calloc(1, sizeof(*accepted));
+                    if (!accepted) {
+                        close(client_fd);
+                        continue;
+                    }
+                    accepted->fd = client_fd;
+                    accepted->file_fd = -1;
+                    struct epoll_event event = {
+                        .events = EPOLLIN,
+                        .data.ptr = accepted,
+                    };
+                    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, client_fd, &event) < 0) {
+                        close(client_fd);
+                        free(accepted);
+                    }
+                }
+                continue;
+            }
+            if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+                close_client(epoll_fd, client);
+                continue;
+            }
+            if (events[i].events & EPOLLIN) {
+                handle_read(epoll_fd, client, root_fd);
+                continue;
+            }
+            if (events[i].events & EPOLLOUT) {
+                if (!write_response(client))
+                    close_client(epoll_fd, client);
+            }
+        }
+    }
+
+    close(epoll_fd);
+    close(listener_fd);
+    close(root_fd);
+    return 0;
+}
