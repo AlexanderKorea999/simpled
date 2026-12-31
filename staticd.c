@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -24,6 +25,14 @@
 #define TARGET_CAP 4096
 #define CACHE_CAP (256U * 1024U * 1024U)
 #define CACHE_BUCKETS 65536
+#define WATCH_BUCKETS 4096
+#define INOTIFY_EVENT_CAP 16384
+
+typedef struct cache_watch {
+    struct cache_watch *next;
+    int descriptor;
+    size_t references;
+} cache_watch_t;
 
 typedef struct cache_entry {
     struct cache_entry *newer;
@@ -31,14 +40,14 @@ typedef struct cache_entry {
     struct cache_entry *hash_next;
     char *path;
     unsigned char *data;
+    char content_type[64];
     size_t allocation_size;
+    size_t file_size;
     size_t hash;
     size_t references;
-    dev_t device;
-    ino_t inode;
-    off_t file_size;
-    struct timespec modified;
-    struct timespec changed;
+    bool cached;
+    cache_watch_t *file_watch;
+    cache_watch_t *directory_watch;
 } cache_entry_t;
 
 typedef struct {
@@ -62,15 +71,75 @@ static volatile sig_atomic_t stopping;
 static cache_entry_t *cache_newest;
 static cache_entry_t *cache_oldest;
 static cache_entry_t *cache_buckets[CACHE_BUCKETS];
+static cache_watch_t *watch_buckets[WATCH_BUCKETS];
 static size_t cache_used;
+static int inotify_fd = -1;
+
+static const char *content_type(const char *path);
 
 static void stop_server(int signal_number) {
     (void)signal_number;
     stopping = 1;
 }
 
+static size_t watch_bucket(int descriptor) {
+    return (unsigned int)descriptor % WATCH_BUCKETS;
+}
+
+static cache_watch_t *find_watch(int descriptor) {
+    for (cache_watch_t *watch = watch_buckets[watch_bucket(descriptor)]; watch;
+         watch = watch->next) {
+        if (watch->descriptor == descriptor)
+            return watch;
+    }
+    return NULL;
+}
+
+static void release_watch(cache_watch_t *watch) {
+    if (!watch || --watch->references != 0)
+        return;
+    cache_watch_t **cursor = &watch_buckets[watch_bucket(watch->descriptor)];
+    while (*cursor && *cursor != watch)
+        cursor = &(*cursor)->next;
+    if (*cursor)
+        *cursor = watch->next;
+    inotify_rm_watch(inotify_fd, watch->descriptor);
+    free(watch);
+}
+
+static cache_watch_t *add_watch_for_fd(int fd) {
+    char proc_path[64];
+    int written = snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    if (written <= 0 || (size_t)written >= sizeof(proc_path))
+        return NULL;
+    uint32_t mask = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF |
+                    IN_MOVE_SELF | IN_CREATE | IN_DELETE | IN_MOVED_FROM |
+                    IN_MOVED_TO;
+    int descriptor = inotify_add_watch(inotify_fd, proc_path, mask);
+    if (descriptor < 0)
+        return NULL;
+    cache_watch_t *watch = find_watch(descriptor);
+    if (watch) {
+        watch->references++;
+        return watch;
+    }
+    watch = calloc(1, sizeof(*watch));
+    if (!watch) {
+        inotify_rm_watch(inotify_fd, descriptor);
+        return NULL;
+    }
+    watch->descriptor = descriptor;
+    watch->references = 1;
+    size_t bucket = watch_bucket(descriptor);
+    watch->next = watch_buckets[bucket];
+    watch_buckets[bucket] = watch;
+    return watch;
+}
+
 static void free_cache_entry(cache_entry_t *entry) {
     cache_used -= entry->allocation_size;
+    release_watch(entry->file_watch);
+    release_watch(entry->directory_watch);
     free(entry->data);
     free(entry->path);
     free(entry);
@@ -97,11 +166,16 @@ static void remove_cache_entry(cache_entry_t *entry) {
     if (*bucket_entry)
         *bucket_entry = entry->hash_next;
     entry->hash_next = NULL;
+    entry->cached = false;
+    release_watch(entry->file_watch);
+    release_watch(entry->directory_watch);
+    entry->file_watch = NULL;
+    entry->directory_watch = NULL;
 }
 
 static void release_cache_entry(cache_entry_t *entry) {
-    if (entry)
-        entry->references--;
+    if (entry && --entry->references == 0 && !entry->cached)
+        free_cache_entry(entry);
 }
 
 static void touch_cache_entry(cache_entry_t *entry) {
@@ -116,16 +190,6 @@ static void touch_cache_entry(cache_entry_t *entry) {
     cache_newest = entry;
 }
 
-static bool cache_metadata_matches(const cache_entry_t *entry,
-                                   const struct stat *info) {
-    return entry->device == info->st_dev && entry->inode == info->st_ino &&
-           entry->file_size == info->st_size &&
-           entry->modified.tv_sec == info->st_mtim.tv_sec &&
-           entry->modified.tv_nsec == info->st_mtim.tv_nsec &&
-           entry->changed.tv_sec == info->st_ctim.tv_sec &&
-           entry->changed.tv_nsec == info->st_ctim.tv_nsec;
-}
-
 static size_t cache_path_hash(const char *path) {
     size_t hash = (size_t)5381;
     for (const unsigned char *cursor = (const unsigned char *)path; *cursor;
@@ -134,8 +198,7 @@ static size_t cache_path_hash(const char *path) {
     return hash;
 }
 
-static cache_entry_t *find_cached_file(const char *path,
-                                      const struct stat *info) {
+static cache_entry_t *find_cached_file(const char *path) {
     size_t hash = cache_path_hash(path);
     cache_entry_t *entry = cache_buckets[hash % CACHE_BUCKETS];
     while (entry) {
@@ -144,18 +207,71 @@ static cache_entry_t *find_cached_file(const char *path,
             entry = next;
             continue;
         }
-        if (cache_metadata_matches(entry, info)) {
-            entry->references++;
-            touch_cache_entry(entry);
-            return entry;
-        }
-        if (entry->references == 0) {
+        entry->references++;
+        touch_cache_entry(entry);
+        return entry;
+    }
+    return NULL;
+}
+
+static void invalidate_watch(cache_watch_t *watch) {
+    if (!watch)
+        return;
+    watch->references++;
+    cache_entry_t *entry = cache_newest;
+    while (entry) {
+        cache_entry_t *next = entry->older;
+        if (entry->file_watch == watch || entry->directory_watch == watch) {
             remove_cache_entry(entry);
-            free_cache_entry(entry);
+            if (entry->references == 0)
+                free_cache_entry(entry);
         }
         entry = next;
     }
-    return NULL;
+    release_watch(watch);
+}
+
+static void invalidate_all_cached_files(void) {
+    cache_entry_t *entry = cache_newest;
+    while (entry) {
+        cache_entry_t *next = entry->older;
+        remove_cache_entry(entry);
+        if (entry->references == 0)
+            free_cache_entry(entry);
+        entry = next;
+    }
+}
+
+static void process_inotify_events(void) {
+    union {
+        struct inotify_event alignment;
+        char bytes[INOTIFY_EVENT_CAP];
+    } buffer;
+    for (;;) {
+        ssize_t bytes = read(inotify_fd, buffer.bytes, sizeof(buffer.bytes));
+        if (bytes < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                return;
+            perror("read inotify");
+            stopping = 1;
+            return;
+        }
+        if (bytes == 0)
+            return;
+        size_t offset = 0;
+        while (offset + sizeof(struct inotify_event) <= (size_t)bytes) {
+            struct inotify_event *event =
+                (struct inotify_event *)(void *)(buffer.bytes + offset);
+            if (event->mask & IN_Q_OVERFLOW) {
+                invalidate_all_cached_files();
+            } else {
+                invalidate_watch(find_watch(event->wd));
+            }
+            offset += sizeof(*event) + event->len;
+        }
+    }
 }
 
 static void evict_cache_entries(size_t required) {
@@ -170,7 +286,8 @@ static void evict_cache_entries(size_t required) {
     }
 }
 
-static cache_entry_t *load_cached_file(const char *path, int file_fd,
+static cache_entry_t *load_cached_file(const char *path, const char *mime_path,
+                                       int file_fd, int directory_fd,
                                        const struct stat *info) {
     if (info->st_size < 0 || (uintmax_t)info->st_size > CACHE_CAP)
         return NULL;
@@ -199,6 +316,33 @@ static cache_entry_t *load_cached_file(const char *path, int file_fd,
         return NULL;
     }
     memcpy(entry->path, path, path_size);
+    entry->file_watch = add_watch_for_fd(file_fd);
+    entry->directory_watch = add_watch_for_fd(directory_fd);
+    if (!entry->file_watch || !entry->directory_watch) {
+        release_watch(entry->file_watch);
+        release_watch(entry->directory_watch);
+        free(entry->path);
+        free(entry->data);
+        free(entry);
+        return NULL;
+    }
+
+    struct stat before_read;
+    if (fstat(file_fd, &before_read) < 0 ||
+        before_read.st_dev != info->st_dev ||
+        before_read.st_ino != info->st_ino ||
+        before_read.st_size != info->st_size ||
+        before_read.st_mtim.tv_sec != info->st_mtim.tv_sec ||
+        before_read.st_mtim.tv_nsec != info->st_mtim.tv_nsec ||
+        before_read.st_ctim.tv_sec != info->st_ctim.tv_sec ||
+        before_read.st_ctim.tv_nsec != info->st_ctim.tv_nsec) {
+        release_watch(entry->file_watch);
+        release_watch(entry->directory_watch);
+        free(entry->path);
+        free(entry->data);
+        free(entry);
+        return NULL;
+    }
     size_t received = 0;
     while (received < file_size) {
         ssize_t count = pread(file_fd, entry->data + received,
@@ -209,6 +353,8 @@ static cache_entry_t *load_cached_file(const char *path, int file_fd,
         }
         if (count < 0 && errno == EINTR)
             continue;
+        release_watch(entry->file_watch);
+        release_watch(entry->directory_watch);
         free(entry->data);
         free(entry->path);
         free(entry);
@@ -217,13 +363,15 @@ static cache_entry_t *load_cached_file(const char *path, int file_fd,
 
     struct stat after_read;
     if (fstat(file_fd, &after_read) < 0 ||
-        !cache_metadata_matches(&(cache_entry_t){
-            .device = info->st_dev,
-            .inode = info->st_ino,
-            .file_size = info->st_size,
-            .modified = info->st_mtim,
-            .changed = info->st_ctim,
-        }, &after_read)) {
+        after_read.st_dev != info->st_dev ||
+        after_read.st_ino != info->st_ino ||
+        after_read.st_size != info->st_size ||
+        after_read.st_mtim.tv_sec != info->st_mtim.tv_sec ||
+        after_read.st_mtim.tv_nsec != info->st_mtim.tv_nsec ||
+        after_read.st_ctim.tv_sec != info->st_ctim.tv_sec ||
+        after_read.st_ctim.tv_nsec != info->st_ctim.tv_nsec) {
+        release_watch(entry->file_watch);
+        release_watch(entry->directory_watch);
         free(entry->data);
         free(entry->path);
         free(entry);
@@ -231,13 +379,21 @@ static cache_entry_t *load_cached_file(const char *path, int file_fd,
     }
 
     entry->allocation_size = allocation_size;
+    entry->file_size = file_size;
     entry->hash = cache_path_hash(path);
     entry->references = 1;
-    entry->device = info->st_dev;
-    entry->inode = info->st_ino;
-    entry->file_size = info->st_size;
-    entry->modified = info->st_mtim;
-    entry->changed = info->st_ctim;
+    int type_written = snprintf(entry->content_type, sizeof(entry->content_type),
+                                "%s", content_type(mime_path));
+    if (type_written <= 0 ||
+        (size_t)type_written >= sizeof(entry->content_type)) {
+        release_watch(entry->file_watch);
+        release_watch(entry->directory_watch);
+        free(entry->data);
+        free(entry->path);
+        free(entry);
+        return NULL;
+    }
+    entry->cached = true;
     cache_used += allocation_size;
     entry->older = cache_newest;
     if (cache_newest)
@@ -301,17 +457,17 @@ static int open_index(int dir_fd) {
     return fd;
 }
 
-static bool set_index_cache_path(const char *path, char *cache_path,
+static bool set_index_cache_path(const char *path, char *mime_path,
                                  size_t capacity) {
     size_t path_len = strlen(path);
     const char *separator = path_len > 0 && path[path_len - 1] == '/' ? "" : "/";
-    int written = snprintf(cache_path, capacity, "%s%sindex.html", path,
+    int written = snprintf(mime_path, capacity, "%s%sindex.html", path,
                            separator);
     return written > 0 && (size_t)written < capacity;
 }
 
-static int open_static_file(int root_fd, const char *path, char *cache_path,
-                            size_t cache_path_capacity) {
+static int open_static_file(int root_fd, const char *path, char *mime_path,
+                            size_t mime_path_capacity, int *parent_fd) {
     int dir_fd = dup(root_fd);
     if (dir_fd < 0)
         return -1;
@@ -324,13 +480,17 @@ static int open_static_file(int root_fd, const char *path, char *cache_path,
 
     if (*cursor == '\0') {
         int fd = open_index(dir_fd);
-        close(dir_fd);
-        if (fd >= 0 && !set_index_cache_path("/", cache_path,
-                                             cache_path_capacity)) {
+        if (fd >= 0 && !set_index_cache_path("/", mime_path,
+                                              mime_path_capacity)) {
             close(fd);
+            close(dir_fd);
             errno = ENAMETOOLONG;
             return -1;
         }
+        if (fd >= 0)
+            *parent_fd = dir_fd;
+        else
+            close(dir_fd);
         return fd;
     }
 
@@ -384,29 +544,36 @@ static int open_static_file(int root_fd, const char *path, char *cache_path,
         }
         if (S_ISDIR(info.st_mode)) {
             int index_fd = open_index(fd);
-            close(fd);
-            close(dir_fd);
             if (index_fd >= 0 &&
-                !set_index_cache_path(path, cache_path, cache_path_capacity)) {
+                !set_index_cache_path(path, mime_path, mime_path_capacity)) {
                 close(index_fd);
+                close(fd);
+                close(dir_fd);
                 errno = ENAMETOOLONG;
                 return -1;
             }
+            close(dir_fd);
+            if (index_fd >= 0)
+                *parent_fd = fd;
+            else
+                close(fd);
             return index_fd;
         }
-        close(dir_fd);
         if (!S_ISREG(info.st_mode) || trailing_slash) {
             close(fd);
+            close(dir_fd);
             errno = EACCES;
             return -1;
         }
         size_t path_size = strlen(path) + 1;
-        if (path_size > cache_path_capacity) {
+        if (path_size > mime_path_capacity) {
             close(fd);
+            close(dir_fd);
             errno = ENAMETOOLONG;
             return -1;
         }
-        memcpy(cache_path, path, path_size);
+        memcpy(mime_path, path, path_size);
+        *parent_fd = dir_fd;
         return fd;
     }
 }
@@ -525,29 +692,40 @@ static bool prepare_response(client_t *client, int root_fd) {
         set_error_response(client, 400, "Bad Request", "Bad Request\n");
         return true;
     }
-    char cache_path[TARGET_CAP + sizeof("/index.html")];
-    int file_fd = open_static_file(root_fd, path, cache_path,
-                                   sizeof(cache_path));
-    if (file_fd < 0) {
-        set_error_response(client, 404, "Not Found", "Not Found\n");
-        return true;
-    }
-    struct stat info;
-    if (fstat(file_fd, &info) < 0 || info.st_size < 0) {
-        close(file_fd);
-        set_error_response(client, 404, "Not Found", "Not Found\n");
-        return true;
-    }
-    client->file_fd = file_fd;
-    client->file_size = info.st_size;
-    client->cached_file = find_cached_file(cache_path, &info);
-    if (!client->cached_file)
-        client->cached_file = load_cached_file(cache_path, file_fd, &info);
+    process_inotify_events();
+    client->cached_file = find_cached_file(path);
+    const char *type;
     if (client->cached_file) {
-        close(client->file_fd);
-        client->file_fd = -1;
+        client->file_size = (off_t)client->cached_file->file_size;
+        type = client->cached_file->content_type;
+    } else {
+        char mime_path[TARGET_CAP + sizeof("/index.html")];
+        int parent_fd = -1;
+        int file_fd = open_static_file(root_fd, path, mime_path,
+                                       sizeof(mime_path), &parent_fd);
+        if (file_fd < 0) {
+            set_error_response(client, 404, "Not Found", "Not Found\n");
+            return true;
+        }
+        struct stat info;
+        if (fstat(file_fd, &info) < 0 || info.st_size < 0) {
+            close(file_fd);
+            close(parent_fd);
+            set_error_response(client, 404, "Not Found", "Not Found\n");
+            return true;
+        }
+        client->file_fd = file_fd;
+        client->file_size = info.st_size;
+        type = content_type(mime_path);
+        client->cached_file =
+            load_cached_file(path, mime_path, file_fd, parent_fd, &info);
+        close(parent_fd);
+        if (client->cached_file) {
+            close(client->file_fd);
+            client->file_fd = -1;
+            type = client->cached_file->content_type;
+        }
     }
-    const char *type = content_type(cache_path);
     int written = snprintf(client->header, sizeof(client->header),
                            "HTTP/1.1 200 OK\r\n"
                            "Content-Length: %lld\r\n"
@@ -559,6 +737,10 @@ static bool prepare_response(client_t *client, int root_fd) {
         if (client->file_fd >= 0)
             close(client->file_fd);
         client->file_fd = -1;
+        if (client->cached_file) {
+            release_cache_entry(client->cached_file);
+            client->cached_file = NULL;
+        }
         set_error_response(client, 500, "Internal Server Error",
                            "Internal Server Error\n");
         return true;
@@ -727,12 +909,26 @@ int main(int argc, char **argv) {
         close(root_fd);
         return 1;
     }
+    inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (inotify_fd < 0) {
+        perror("inotify_init1");
+        close(epoll_fd);
+        close(listener_fd);
+        close(root_fd);
+        return 1;
+    }
     struct epoll_event listener_event = {
         .events = EPOLLIN,
         .data.ptr = NULL,
     };
-    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listener_fd, &listener_event) < 0) {
+    struct epoll_event inotify_event = {
+        .events = EPOLLIN,
+        .data.ptr = &inotify_fd,
+    };
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listener_fd, &listener_event) < 0 ||
+        epoll_ctl(epoll_fd, EPOLL_CTL_ADD, inotify_fd, &inotify_event) < 0) {
         perror("epoll_ctl");
+        close(inotify_fd);
         close(epoll_fd);
         close(listener_fd);
         close(root_fd);
@@ -761,8 +957,8 @@ int main(int argc, char **argv) {
             break;
         }
         for (int i = 0; i < count; i++) {
-            client_t *client = events[i].data.ptr;
-            if (!client) {
+            void *event_data = events[i].data.ptr;
+            if (!event_data) {
                 for (;;) {
                     int client_fd = accept4(listener_fd, NULL, NULL,
                                             SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -791,6 +987,11 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
+            if (event_data == &inotify_fd) {
+                process_inotify_events();
+                continue;
+            }
+            client_t *client = event_data;
             if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
                 close_client(epoll_fd, client);
                 continue;
@@ -807,6 +1008,7 @@ int main(int argc, char **argv) {
     }
 
     close(epoll_fd);
+    close(inotify_fd);
     close(listener_fd);
     close(root_fd);
     return 0;

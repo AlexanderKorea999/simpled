@@ -5,8 +5,8 @@ connections and `sendfile(2)` to transfer file data without copying it through
 userspace. Files that fit are cached in memory on first request (up to 256 MiB
 by default) and served directly from RAM. The least-recently-used entries are
 evicted to stay within the cache limit; files that do not fit are sent with
-`sendfile(2)`. Cached content is checked against file metadata on each request,
-so file changes are picked up automatically.
+`sendfile(2)`. `inotify` invalidates cached files when content or directory
+entries change, so cache hits do not need to reopen or stat the file.
 
 ## Build and run
 
